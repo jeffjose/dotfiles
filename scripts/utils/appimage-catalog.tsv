@@ -61,3 +61,4 @@ kdenlive	https://kdenlive.org/download/#page	-	Kdenlive (full non-linear video e
 shotcut	https://github.com/mltframework/shotcut	-	Shotcut (open-source video editor on MLT; lighter and quicker to learn than Kdenlive)
 pinta	https://github.com/pkgforge-dev/Pinta-AppImage	-	Pinta (simple Paint.NET-style image editor on GTK4/libadwaita: crop, rotate, resize, adjustments/effects, text, layers). Upstream ships no AppImage, only Flathub, so this is the unofficial pkgforge-dev build.
 upscayl	https://github.com/upscayl/upscayl	-	Upscayl (AI image upscaler: Real-ESRGAN models on the GPU via Vulkan, single image or batch)
+antigravity	https://github.com/pkgforge-dev/Antigravity-AppImage	-	Google Antigravity (agent-first app: Agent Manager for driving coding agents across workspaces). Google ships only .deb/.rpm/tarball, so this is the unofficial pkgforge-dev build.
