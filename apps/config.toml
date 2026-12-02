@@ -58,6 +58,9 @@ claude = "latest"
 "cargo:https://github.com/jeffjose/magicfs" = "branch:main"
 "cargo:https://github.com/jeffjose/jot" = "branch:main"
 gcloud = "latest"
+# Prebuilt native Rust binary (not npm:@googleworkspace/cli, to avoid aube postinstall issues).
+# Linux uses musl builds because the gnu release requires GLIBC 2.39 (Ubuntu 22.04 has 2.35).
+"github:googleworkspace/cli" = { version = "latest", platforms = { linux-x64 = { asset_pattern = "*x86_64-unknown-linux-musl.tar.gz" }, linux-arm64 = { asset_pattern = "*aarch64-unknown-linux-musl.tar.gz" } } }
 
 [settings]
 experimental = true
