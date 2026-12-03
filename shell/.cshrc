@@ -275,8 +275,10 @@ endif
 # it (by JOT_PANE_KEY), and a VS Code terminal one from no jot pane in its folder
 # (dotfiles/bin/claude-sessions; twig's notice says when
 # some are waiting). Python starts only while some are, or once after a boot.
+# A pane jot resumed itself (Restore, see jot's resume.rs) says JOT_RESUMED:
+# its session is not claimed again when it ends.
 if ( $?_vscode ) then
-    if ( $_vscode && -X claude-sessions ) then
+    if ( $_vscode && -X claude-sessions && ! $?JOT_RESUMED ) then
         if ( -e ~/.local/state/claude-sessions/pending.json || ! -e /run/user/$uid/claude-sessions-boot ) then
             set _claude_resume = "`claude-sessions claim`"
             if ( "$_claude_resume" != "" ) eval "$_claude_resume"
