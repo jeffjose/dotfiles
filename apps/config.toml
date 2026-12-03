@@ -57,6 +57,7 @@ claude = "latest"
 "cargo:https://github.com/jeffjose/safeclean" = "branch:main"
 "cargo:https://github.com/jeffjose/magicfs" = "branch:main"
 "cargo:https://github.com/jeffjose/jot" = "branch:main"
+"cargo:https://github.com/jeffjose/random" = "branch:main"
 gcloud = "latest"
 # Prebuilt native Rust binary (not npm:@googleworkspace/cli, to avoid aube postinstall issues).
 # Linux uses musl builds because the gnu release requires GLIBC 2.39 (Ubuntu 22.04 has 2.35).
