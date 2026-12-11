@@ -19,8 +19,11 @@ if ("`alias precmd`" !~ *_twst*) then
     alias precmd "set _twst = \$status; `alias precmd`"
 endif
 alias _jt_precmd 'printf "%s]133;D;%s%s%s]7;file://%s%s%s%s]133;A%s" "$_jt_e" "$_twst" "$_jt_b" "$_jt_e" "$HOST" "$cwd" "$_jt_b" "$_jt_e" "$_jt_b"'
-# After Enter, before the command runs: its output starts.
-alias _jt_postcmd 'printf "%s]133;C%s" "$_jt_e" "$_jt_b"'
+# After Enter, before the command runs: its output starts, and the command
+# line itself, as history has it (!! and such already expanded), so jot
+# never reads it off the screen with the prompt in it. Percent-encoded as
+# kitty's cmdline_url, % and ; at least (the mark's own separator).
+alias _jt_postcmd 'printf "%s]133;C;cmdline_url=%s%s" "$_jt_e" "`history -h 1 | sed -e '"'"'s/%/%25/g;s/;/%3B/g'"'"'`" "$_jt_b"'
 
 if ("`alias precmd`" == "") then
     alias precmd _jt_precmd
