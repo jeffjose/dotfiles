@@ -1,0 +1,13 @@
+# Keeps ~/.local/state/nas/artifacts pointing at the NAS only while it answers.
+# See scripts/utils/nas-link.sh. Linked and started by ./setup.
+[Unit]
+Description=Link to the artifacts on the NAS, while it answers
+
+[Service]
+ExecStart=%h/dotfiles/scripts/utils/nas-link.sh
+Restart=always
+RestartSec=5s
+Nice=10
+
+[Install]
+WantedBy=default.target

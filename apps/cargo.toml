@@ -1,0 +1,11 @@
+# ~/.cargo/config.toml on the machines that share compiled crates (see the kache
+# part of ./setup). Linked only once kache is installed: with this in place and
+# no kache, cargo cannot build anything, kache included.
+
+[build]
+rustc-wrapper = "kache"
+
+[env]
+HOST_CC = "kache cc"
+HOST_CXX = "kache c++"
+CC_KNOWN_WRAPPER_CUSTOM = "kache"
