@@ -302,6 +302,7 @@ refresh_branch_tools() {
       # Up to date: a dev copy older than this build is one left behind by a
       # rebuild on another day, or on this machine before mise had built it.
       drop_stale_dev_copy "$path"
+      drop_old_checkouts "$url" "$path"
     fi
   done < <(mise ls --current --json 2>/dev/null |
     jq -r 'to_entries[] | .key as $k | .value[]
@@ -323,6 +324,7 @@ refresh_branch_tools() {
     if $ok; then
       end_step
       drop_dev_copy "$path"
+      drop_old_checkouts "${tool#cargo:}" "$path"
     else
       end_step
       warn "building $tool failed; continuing"
@@ -409,6 +411,39 @@ drop_stale_dev_copy() {
       return
     fi
   done < <(sed -n 's/.*= \[\(.*\)\]/\1/p' "$1/.crates.toml" 2>/dev/null | tr -d '" ' | tr ',' '\n')
+}
+
+# cargo keeps a checkout of every commit it has ever built from a git repo, in
+# ~/.cargo/git/checkouts/<repo>-<hash>/<short commit>, with the submodules and
+# whatever a build script left in it: 61 of jot came to 31 GB. Only the one
+# mise's build is of is kept. Nothing is lost with the others: cargo makes a
+# checkout again, from its copy of the repo in ~/.cargo/git/db, if it needs it.
+#
+# The <repo>-<hash> directory is known by having the built commit in it, so
+# another repo of the same name is left alone. While a cargo runs nothing is
+# removed, as it could be building in one of these; the next run does it.
+#
+# drop_old_checkouts <repo url> <mise install path>
+drop_old_checkouts() {
+  local name=${1##*/} built dir old kept removed=0
+  name=${name%.git}
+  built=$(grep -oE '#[0-9a-f]{40}' "$2/.crates.toml" 2>/dev/null | head -n1 | tr -d '#') || true
+  [[ -n "$name" && -n "$built" ]] || return 0
+  ! pgrep -x cargo >/dev/null 2>&1 || return 0
+  for kept in "${CARGO_HOME:-$HOME/.cargo}/git/checkouts/$name"-*/"${built:0:7}"*; do
+    [[ -d "$kept" && "$built" == "${kept##*/}"* ]] || continue
+    dir=${kept%/*}
+    for old in "$dir"/*; do
+      # Only what is named as a commit is.
+      [[ -d "$old" && "$old" != "$kept" && "${old##*/}" =~ ^[0-9a-f]{7,40}$ ]] || continue
+      if rm -rf -- "${old:?}"; then
+        ((removed++)) || true
+      else
+        warn "could not remove $old"
+      fi
+    done
+  done
+  [[ $removed -eq 0 ]] || say "$YELLOW" "Removed" "$removed old checkout$([[ $removed -eq 1 ]] || echo s) of $name"
 }
 
 # Point rustup's default toolchain at the rust mise resolved.
