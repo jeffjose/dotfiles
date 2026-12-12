@@ -19,6 +19,10 @@
 #                     then check that every mise tool is installed, shimmed
 #                     and executable (reinstalling the ones that are not).
 #                     Nothing else is upgraded. This is what `m` runs.
+#   --publish NAME    Only the branch-built tool of exactly that name: bring it
+#                     up to date and put the build on the NAS. My other
+#                     machines run this over ssh on the fast one, so that each
+#                     commit is compiled once (see scripts/lib/artifacts.sh).
 #   -v, --verbose     Show everything mise prints, live. By default only what
 #                     changed and what went wrong is shown; the rest goes to a
 #                     log, whose path is printed when something fails.
@@ -64,6 +68,8 @@ if is_corp_host; then
   fi
 fi
 
+source "$HOME/dotfiles/scripts/lib/artifacts.sh"
+
 MISE_DATA_DIR="${MISE_DATA_DIR:-$HOME/.local/share/mise}"
 MISE_CACHE_DIR="${MISE_CACHE_DIR:-$HOME/.cache/mise}"
 
@@ -77,6 +83,7 @@ verbose=0
 check=0
 branches=0
 update=0
+publish=""
 names=() # bare words: the same as --filter, any number of them
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -84,6 +91,7 @@ while [[ $# -gt 0 ]]; do
     -c|--check) check=1; shift ;;
     -u|--update) update=1; check=1; shift ;;
     -b|--branches) branches=1; shift ;;
+    --publish) publish="${2:?--publish needs a tool name}"; shift 2 ;;
     -f|--filter) filter="${2:?--filter needs a pattern}"; shift 2 ;;
     --filter=*)  filter="${1#*=}"; shift ;;
     -h|--help)   sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; exit 0 ;;
@@ -281,7 +289,7 @@ mise_upgrade() {
 #
 # refresh_branch_tools [tool...]: all such tools, or only the ones named.
 refresh_branch_tools() {
-  local tool path branch url built tip entry
+  local tool path branch url built tip entry name
   local -a stale=()
   while IFS=$'\t' read -r tool path branch; do
     if [[ $# -gt 0 ]] && ! printf '%s\n' "$@" | grep -qxF -- "$tool"; then
@@ -294,15 +302,20 @@ refresh_branch_tools() {
       warn "could not read $branch of $url; leaving it as is"
     elif [[ "$built" != "$tip" ]]; then
       if [[ -n "$built" ]]; then
-        stale+=("$tool"$'\t'"$path"$'\t'"Rebuilding"$'\t'"${url##*/} ${built:0:7} → ${tip:0:7}")
+        stale+=("$tool"$'\t'"$path"$'\t'"Rebuilding"$'\t'"$tip"$'\t'"${url##*/} ${built:0:7} → ${tip:0:7}")
       else
-        stale+=("$tool"$'\t'"$path"$'\t'"Installing"$'\t'"${url##*/} ${tip:0:7}")
+        stale+=("$tool"$'\t'"$path"$'\t'"Installing"$'\t'"$tip"$'\t'"${url##*/} ${tip:0:7}")
       fi
     else
       # Up to date: a dev copy older than this build is one left behind by a
       # rebuild on another day, or on this machine before mise had built it.
       drop_stale_dev_copy "$path"
       drop_old_checkouts "$url" "$path"
+      # A build from before there was a store, or from while the NAS was away.
+      name=${url##*/} name=${name%.git}
+      if is_artifacts_builder && artifacts_on && ! artifacts_has "$name" "$tip"; then
+        publish_build "$name" "$tip" "$path"
+      fi
     fi
   done < <(mise ls --current --json 2>/dev/null |
     jq -r 'to_entries[] | .key as $k | .value[]
@@ -313,9 +326,14 @@ refresh_branch_tools() {
   [[ ${#stale[@]} -gt 0 ]] || return 0
   local verb what ok
   for entry in "${stale[@]}"; do
-    IFS=$'\t' read -r tool path verb what <<<"$entry"
-    begin_step "$GREEN" "$verb" "$what"
+    IFS=$'\t' read -r tool path verb tip what <<<"$entry"
     ok=false
+    name=${tool##*/} name=${name%.git}
+    if fetch_build "$tool" "$path" "$name" "$tip" "$what"; then
+      drop_dev_copy "$path"
+      continue
+    fi
+    begin_step "$GREEN" "$verb" "$what"
     if [[ $verb == Rebuilding ]]; then
       staged_rebuild "$tool" "$path" && ok=true
     else
@@ -325,10 +343,67 @@ refresh_branch_tools() {
       end_step
       drop_dev_copy "$path"
       drop_old_checkouts "${tool#cargo:}" "$path"
+      if artifacts_on; then publish_build "$name" "$tip" "$path"; fi
     else
       end_step
       warn "building $tool failed; continuing"
     fi
+  done
+}
+
+# fetch_build <tool> <mise install path> <name> <commit> <what, for the step line>
+#
+# Install a build another machine made. If there is none of this commit yet,
+# the builder is asked to make it, when it can be reached. Fails if the tool
+# has to be compiled here after all; nothing has been changed then.
+fetch_build() {
+  local tool=$1 path=$2 name=$3 commit=$4 what=$5 staging status=0
+  artifacts_on || return 1
+  if ! artifacts_has "$name" "$commit"; then
+    artifacts_can_ask || return 1
+    begin_step "$CYAN" "Building" "$name ${commit:0:7} on $ARTIFACTS_BUILDER"
+    quietly artifacts_ask "$name" || true
+    end_step
+    artifacts_has "$name" "$commit" || return 1
+  fi
+  begin_step "$GREEN" "Fetching" "$what"
+  mkdir -p "${path%/*}" && staging=$(mktemp -d "${path%/*}/.staging.XXXXXX") || status=1
+  if [[ $status -eq 0 ]]; then
+    quietly artifacts_fetch "$name" "$commit" "$staging" ||
+      { status=1; warn "not using the shared build of $name; compiling it here"; }
+    [[ $status -ne 0 ]] || swap_in "$staging" "$path" || status=1
+    rm -rf "$staging"
+  fi
+  # What `mise install` leaves beside the install, and reshim wants to see.
+  if [[ $status -eq 0 && ! -e "${path%/*}/.mise.backend.toml" ]]; then
+    printf 'short = "%s"\nfull = "%s"\nexplicit_backend = true\n' "$tool" "$tool" >"${path%/*}/.mise.backend.toml"
+    quietly mise reshim || true
+  fi
+  end_step
+  return $status
+}
+
+# publish_build <name> <commit> <mise install path>
+publish_build() {
+  begin_step "$GREEN" "Sharing" "$1 ${2:0:7}"
+  if quietly artifacts_publish "$@"; then
+    end_step
+  else
+    end_step
+    warn "could not share the build of $1; continuing"
+  fi
+}
+
+# swap_in <staging dir> <mise install path>: put a finished build in place, one
+# rename per file.
+swap_in() {
+  local staging=$1 path=$2 bin f
+  mkdir -p "$path/bin" || return 1
+  for bin in "$staging"/bin/*; do
+    mv -f "$bin" "$path/bin/${bin##*/}" || return 1
+  done
+  for f in .mise-cargo-install.toml .crates2.json .crates.toml; do
+    [[ ! -f "$staging/$f" ]] || mv -f "$staging/$f" "$path/$f" || return 1
   done
 }
 
@@ -343,7 +418,7 @@ refresh_branch_tools() {
 # the tool is never missing, and running copies keep their old inode. The
 # cargo metadata goes across too, so the next check sees the new commit.
 staged_rebuild() {
-  local tool=$1 path=$2 url branch staging bin f status=0
+  local tool=$1 path=$2 url branch staging f status=0
   local -a args
   url=${tool#cargo:}
   branch=$(mise ls --current --json 2>/dev/null |
@@ -361,13 +436,7 @@ staged_rebuild() {
   # cargo from inside mise's environment, as the mise install would use.
   quietly env -C "$HOME" mise exec -- cargo "${args[@]}" --root "$staging" || status=$?
   if [[ $status -eq 0 ]] && compgen -G "$staging/bin/*" >/dev/null; then
-    mkdir -p "$path/bin"
-    for bin in "$staging"/bin/*; do
-      mv -f "$bin" "$path/bin/${bin##*/}"
-    done
-    for f in .crates.toml .crates2.json; do
-      [[ -f "$staging/$f" ]] && mv -f "$staging/$f" "$path/$f"
-    done
+    swap_in "$staging" "$path" || status=1
   else
     [[ $status -ne 0 ]] || status=1
   fi
@@ -385,6 +454,8 @@ staged_rebuild() {
 # drop_dev_copy <mise install path>
 drop_dev_copy() {
   local cargo_home="${CARGO_HOME:-$HOME/.cargo}" crate
+  # --publish is another machine asking; what is being worked on here stays.
+  [[ -z "$publish" ]] || return 0
   while read -r crate; do
     grep -q "^\"$crate " "$cargo_home/.crates.toml" 2>/dev/null || continue
     if cargo uninstall --quiet --root "$cargo_home" "$crate"; then
@@ -732,6 +803,16 @@ if [[ $check -eq 1 ]]; then
   branch_status
   [[ $update -eq 1 && ${#BEHIND_TOOLS[@]} -gt 0 ]] || exit 0
   tools=("${BEHIND_TOOLS[@]}")
+fi
+
+if [[ -n "$publish" ]]; then
+  artifacts_on || { err "$ARTIFACTS_DIR is not there"; exit 1; }
+  mapfile -t tools < <(mise ls --current --json 2>/dev/null | jq -r 'keys[]' |
+    awk -v name="$publish" '/^cargo:https:/ { n = $0; sub(/.*\//, "", n); sub(/\.git$/, "", n); if (n == name) print }')
+  [[ ${#tools[@]} -gt 0 ]] || { err "no branch-built tool is called $publish"; exit 1; }
+  sync_rustup_default
+  refresh_branch_tools "${tools[@]}"
+  exit 0
 fi
 
 if [[ $branches -eq 1 ]]; then
