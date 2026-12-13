@@ -146,7 +146,8 @@ skip() {
 # Directories
 for dir in "${DIRECTORIES[@]}"; do
   if [ -d "$dir" ]; then
-    skip "$(short "$dir")"
+    ((fresh++)) || true
+    [ $VERBOSE -eq 0 ] || say "$DIM" "Fresh" "$DIM$(short "$dir")$RESET"
   else
     run "$GREEN" "Creating" "$(short "$dir")" mkdir -p "$dir"
   fi
@@ -155,7 +156,8 @@ done
 # Empty files
 for file in /tmp/cwdcmd_recent_dirs "$HOME/.aliases.sensitive.sh"; do
   if [ -e "$file" ]; then
-    skip "$(short "$file")"
+    ((fresh++)) || true
+    [ $VERBOSE -eq 0 ] || say "$DIM" "Fresh" "$DIM$(short "$file")$RESET"
   else
     run "$GREEN" "Creating" "$(short "$file")" touch "$file"
   fi
@@ -163,12 +165,13 @@ done
 
 # link <source> <target>: symlink target → source, backing up a real file in the way
 link() {
-  local src="$1" target="$2"
-  local detail="$(short "$target") → $(short "$src")"
+  local src="$1" target="$2" detail
   if [ -L "$target" ] && [ "$(readlink "$target")" = "$src" ]; then
-    skip "$detail"
+    ((fresh++)) || true
+    [ $VERBOSE -eq 0 ] || say "$DIM" "Fresh" "$DIM$(short "$target") → $(short "$src")$RESET"
     return 0
   fi
+  detail="$(short "$target") → $(short "$src")"
   if [ -e "$target" ] && [ ! -L "$target" ]; then
     run "$YELLOW" "Backing up" "$(short "$target") → $(short "$target$BACKUP_SUFFIX")" mv "$target" "$target$BACKUP_SUFFIX"
   fi
@@ -178,7 +181,7 @@ link() {
 # Bin scripts (scrn among them: it picks the newest screen installed)
 for script in "$DOTFILES_DIR/bin/"*; do
   [ -f "$script" ] || continue
-  link "$script" "$HOME/bin/$(basename "$script")"
+  link "$script" "$HOME/bin/${script##*/}"
 done
 
 # Symlinks, sorted by target so the output is stable

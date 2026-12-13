@@ -43,11 +43,24 @@ artifacts_on() {
   [[ $ARTIFACTS_STATE == on ]]
 }
 
-is_artifacts_builder() { [[ "$(hostname -s 2>/dev/null)" == "$ARTIFACTS_BUILDER" ]]; }
+ARTIFACTS_HOST_SHORT=""
+is_artifacts_builder() {
+  [[ -n "$ARTIFACTS_HOST_SHORT" ]] || ARTIFACTS_HOST_SHORT=$(hostname -s 2>/dev/null || true)
+  [[ "$ARTIFACTS_HOST_SHORT" == "$ARTIFACTS_BUILDER" ]]
+}
 
 # artifacts_tool_dir <tool name>
+ARTIFACTS_PLATFORM=""
+artifacts_platform() {
+  if [[ -z "$ARTIFACTS_PLATFORM" ]]; then
+    local os
+    os=$(uname -s)
+    ARTIFACTS_PLATFORM="${os,,}-$(uname -m)"
+  fi
+}
 artifacts_tool_dir() {
-  printf '%s/bin/%s-%s/%s' "$ARTIFACTS_DIR" "$(uname -s | tr '[:upper:]' '[:lower:]')" "$(uname -m)" "$1"
+  artifacts_platform
+  printf '%s/bin/%s/%s' "$ARTIFACTS_DIR" "$ARTIFACTS_PLATFORM" "$1"
 }
 
 # artifacts_has <tool name> <commit>

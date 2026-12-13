@@ -65,39 +65,42 @@ APPIMAGE_CATALOG="$HOME/dotfiles/scripts/utils/appimage-catalog.tsv"
 #
 # DOTFILES_HOST_KIND=corp|personal overrides the detection, for a machine the
 # checks get wrong and for trying the corp path out on a personal one.
+_IS_CORP_HOST=""
 is_corp_host() {
   case "${DOTFILES_HOST_KIND:-}" in
     corp) return 0 ;;
     personal) return 1 ;;
   esac
 
-  local fqdn shortname domain
+  if [[ -n "$_IS_CORP_HOST" ]]; then
+    return "$_IS_CORP_HOST"
+  fi
+
+  # Fast local glinux-only markers first before invoking hostname/DNS.
+  if [[ -d /google || -d /usr/local/google ]] ||
+    { [[ -f /etc/lsb-release ]] && grep -qi 'glinux\|goobuntu' /etc/lsb-release 2>/dev/null; }; then
+    _IS_CORP_HOST=0
+    return 0
+  fi
+
+  local fqdn domain
 
   fqdn=$(hostname -f 2>/dev/null || true)
-  [ -z "$fqdn" ] && fqdn=$(hostname --fqdn 2>/dev/null || true)
-  [ -z "$fqdn" ] && fqdn=$(hostname 2>/dev/null || true)
-  shortname=$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)
+  [[ -z "$fqdn" ]] && fqdn=$(hostname --fqdn 2>/dev/null || true)
+  [[ -z "$fqdn" ]] && fqdn=$(hostname 2>/dev/null || true)
   domain=$(hostname -d 2>/dev/null || true)
 
-  fqdn=$(echo "$fqdn" | tr '[:upper:]' '[:lower:]')
-  domain=$(echo "$domain" | tr '[:upper:]' '[:lower:]')
-  shortname=$(echo "$shortname" | tr '[:upper:]' '[:lower:]')
+  fqdn=${fqdn,,}
+  domain=${domain,,}
 
   case "$fqdn" in
-    *.google.com|*.corp.google.com|*.c.googlers.com) return 0 ;;
+    *.google.com|*.corp.google.com|*.c.googlers.com) _IS_CORP_HOST=0; return 0 ;;
   esac
   case "$domain" in
-    google.com|corp.google.com|c.googlers.com) return 0 ;;
+    google.com|corp.google.com|c.googlers.com) _IS_CORP_HOST=0; return 0 ;;
   esac
 
-  # Belt and suspenders: glinux-only markers.
-  if [ -f /etc/lsb-release ] && grep -qi 'glinux\|goobuntu' /etc/lsb-release 2>/dev/null; then
-    return 0
-  fi
-  if [ -d /google ] || [ -d /usr/local/google ]; then
-    return 0
-  fi
-
+  _IS_CORP_HOST=1
   return 1
 }
 

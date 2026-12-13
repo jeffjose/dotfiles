@@ -173,10 +173,14 @@ begin_step() {
   fi
 }
 start_ticker() {
-  local start=${EPOCHSECONDS:-$(date +%s)} s
+  local start=${EPOCHSECONDS:-$(date +%s)} s spid=""
   (
-    trap 'exit 0' TERM
-    while sleep 1 && kill -0 $$ 2>/dev/null; do
+    trap '[[ -z "$spid" ]] || kill "$spid" 2>/dev/null; exit 0' TERM
+    while kill -0 $$ 2>/dev/null; do
+      sleep 1 &
+      spid=$!
+      wait "$spid" 2>/dev/null || break
+      spid=""
       s=$((${EPOCHSECONDS:-$(date +%s)} - start))
       if ((s < 60)); then
         printf '\r%s %s(%ds)%s\e[K' "$STEP_LINE" "$DIM" "$s" "$RESET"
@@ -190,12 +194,20 @@ start_ticker() {
 # Stop the ticker and put the step line back as it was, without a time.
 stop_ticker() {
   [[ -n "$STEP_TICKER" ]] || return 0
-  kill "$STEP_TICKER" 2>/dev/null
-  wait "$STEP_TICKER" 2>/dev/null
+  kill "$STEP_TICKER" 2>/dev/null || true
+  wait "$STEP_TICKER" 2>/dev/null || true
   STEP_TICKER=""
   printf '\r%s\e[K' "$STEP_LINE"
 }
-trap 'stop_ticker' EXIT
+WORK_DIR=""
+ensure_work_dir() {
+  [[ -n "$WORK_DIR" ]] || WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/update_mise.XXXXXX")
+}
+cleanup() {
+  stop_ticker
+  [[ -z "$WORK_DIR" ]] || rm -rf "$WORK_DIR"
+}
+trap 'cleanup' EXIT
 end_step() {
   local took
   took=$(elapsed "$STEP_START")
@@ -220,11 +232,12 @@ close_step() {
 # "upgrading non-version tool requests". Both are expected for a branch ref, so
 # drop just those lines from stderr; every other warning still gets through.
 #
-# Without -v none of that is on screen anyway: the tools are upgraded quietly
-# one at a time, each on a line with how long it took, and the releases mise
-# held back for being under a day old (minimum_release_age) are summed up in a
-# line each. One at a time costs mise's parallel jobs, but a slow cargo build
-# is then a line with its own time rather than part of one long wait.
+# Without -v none of that is on screen anyway: prebuilt/non-cargo tools are
+# upgraded together in one `mise upgrade` so mise downloads, extracts and
+# reshims them in parallel (falling back to one-by-one if the batch fails so a
+# single broken tool never blocks the rest). `cargo:` tools compile from source
+# and already saturate the CPU, so they run one at a time, each with its own
+# live ticker. Releases held back by minimum_release_age are listed below.
 mise_upgrade() {
   if [[ $verbose -eq 1 ]]; then
     mise upgrade "$@" 2> >(grep -v -e 'something weird happened with versioning' \
@@ -233,26 +246,78 @@ mise_upgrade() {
   fi
 
   # Tools are named the short way in both lists below: "codex", not
-  # "npm:@openai/codex".
+  # "npm:@openai/codex". Outdated checks are pure HTTP metadata lookups, so a
+  # higher job count cuts cold discovery time without touching anything on disk.
+  local jobs="${MISE_JOBS:-24}"
   local tool name cur new status=0 held outdated width=0 cwidth=0
-  outdated=$(mise outdated --json "$@" 2>/dev/null |
+  local -a fast_rows=() fast_tools=() cargo_rows=()
+  local has_rust=0
+  outdated=$(mise outdated --json -j "$jobs" "$@" 2>/dev/null |
     jq -r 'to_entries[] | "\(.key)\t\(.key | sub(".*[:/]"; ""))\t\(.value.current // "-")\t\(.value.latest // "?")"' 2>/dev/null || true)
   while IFS=$'\t' read -r tool name cur new; do
+    [[ -n "$tool" ]] || continue
     ((${#name} > width)) && width=${#name}
     ((${#cur} > cwidth)) && cwidth=${#cur}
+    if [[ "$tool" == cargo:* ]]; then
+      cargo_rows+=("$tool"$'\t'"$name"$'\t'"$cur"$'\t'"$new")
+    else
+      fast_rows+=("$tool"$'\t'"$name"$'\t'"$cur"$'\t'"$new")
+      fast_tools+=("$tool")
+      [[ "$tool" != rust ]] || has_rust=1
+    fi
   done <<<"$outdated"
 
   # The held-back releases are only in what mise prints while upgrading; a dry
-  # run prints them too, for all the tools, in a fraction of a second.
-  quietly mise upgrade --dry-run "$@" || true
+  # run prints them too, for all the tools, in a fraction of a second (the
+  # remote-version cache was just warmed by `mise outdated` above).
+  quietly mise upgrade --dry-run -j "$jobs" "$@" || true
   local held_from=$QUIET_FROM
 
-  while IFS=$'\t' read -r tool name cur new; do
-    [[ -n "$tool" ]] || continue
+  local row batch_status=0
+  if [[ ${#fast_rows[@]} -eq 1 ]]; then
+    IFS=$'\t' read -r tool name cur new <<<"${fast_rows[0]}"
     begin_step "$GREEN" "Upgrading" "$(printf '%-*s  %-*s → %s' "$width" "$name" "$cwidth" "$cur" "$new")"
     quietly mise upgrade "$tool" || status=$?
     end_step
-  done <<<"$outdated"
+  elif [[ ${#fast_rows[@]} -gt 1 ]]; then
+    for row in "${fast_rows[@]}"; do
+      IFS=$'\t' read -r tool name cur new <<<"$row"
+      say "$GREEN" "Upgrading" "$(printf '%-*s  %-*s → %s' "$width" "$name" "$cwidth" "$cur" "$new")"
+    done
+    begin_step "$GREEN" "Upgrading" "${#fast_tools[@]} tools in parallel"
+    quietly mise upgrade "${fast_tools[@]}" || batch_status=$?
+    end_step
+    if [[ $batch_status -ne 0 ]]; then
+      # Retry any tools that did not make it, one by one, so one broken tool
+      # never takes the rest of the batch with it.
+      local remaining
+      remaining=$(mise outdated --json -j "$jobs" "${fast_tools[@]}" 2>/dev/null |
+        jq -r 'keys[]' 2>/dev/null || true)
+      if [[ -z "$remaining" ]]; then
+        status=$batch_status
+      else
+        for row in "${fast_rows[@]}"; do
+          IFS=$'\t' read -r tool name cur new <<<"$row"
+          grep -qxF -- "$tool" <<<"$remaining" || continue
+          begin_step "$GREEN" "Retrying" "$(printf '%-*s  %-*s → %s' "$width" "$name" "$cwidth" "$cur" "$new")"
+          quietly mise upgrade "$tool" || status=$?
+          end_step
+        done
+      fi
+    fi
+  fi
+
+  # If rust was upgraded above, point rustup at it before any cargo: builds.
+  if [[ $has_rust -eq 1 && ${#cargo_rows[@]} -gt 0 ]]; then
+    sync_rustup_default
+  fi
+
+  for row in "${cargo_rows[@]}"; do
+    IFS=$'\t' read -r tool name cur new <<<"$row"
+    begin_step "$GREEN" "Upgrading" "$(printf '%-*s  %-*s → %s' "$width" "$name" "$cwidth" "$cur" "$new")"
+    quietly mise upgrade "$tool" || status=$?
+    end_step
+  done
   [[ -n "$outdated" ]] || say "$DIM" "Fresh" "${DIM}nothing to upgrade$RESET"
 
   held=$(log_since "$held_from" |
@@ -269,6 +334,50 @@ mise_upgrade() {
     say "$DIM" "Held back" "$(printf '%s%-*s  %-*s  (under 24h old)%s' "$DIM" "$width" "$name" "$vwidth" "$new" "$RESET")"
   done <<<"$held"
   return $status
+}
+
+# List every branch-pinned cargo git tool as "tool<TAB>install_path<TAB>branch".
+list_branch_tools() {
+  mise ls --current --json 2>/dev/null |
+    jq -r 'to_entries[] | .key as $k | .value[]
+           | select(($k | startswith("cargo:https://")) and (.version | startswith("branch:")))
+           | "\($k)\t\(.install_path)\t\(.version | ltrimstr("branch:"))"' 2>/dev/null || true
+}
+
+# Probe branch tips on GitHub in parallel. Can be started ahead of
+# `mise self-update` (pure git, touches nothing mise uses) so the network round
+# trips overlap and are done by the time `refresh_branch_tools` reads them.
+BRANCH_PROBED=0
+BRANCH_PROBE_ROWS=()
+BRANCH_PROBE_PIDS=()
+BRANCH_PROBE_DIR=""
+start_branch_probes() {
+  ensure_work_dir
+  BRANCH_PROBE_DIR="$WORK_DIR/branch-tips"
+  rm -rf "$BRANCH_PROBE_DIR"
+  mkdir -p "$BRANCH_PROBE_DIR"
+  BRANCH_PROBE_ROWS=()
+  BRANCH_PROBE_PIDS=()
+  local tool path branch url idx=0
+  while IFS=$'\t' read -r tool path branch; do
+    [[ -n "$tool" ]] || continue
+    if [[ $# -gt 0 ]] && ! printf '%s\n' "$@" | grep -qxF -- "$tool"; then
+      continue
+    fi
+    BRANCH_PROBE_ROWS+=("$tool"$'\t'"$path"$'\t'"$branch")
+    url=${tool#cargo:}
+    (
+      git ls-remote "$url" "refs/heads/$branch" 2>/dev/null | cut -f1 >"$BRANCH_PROBE_DIR/$idx"
+    ) &
+    BRANCH_PROBE_PIDS+=($!)
+    ((idx++)) || true
+  done < <(list_branch_tools)
+  BRANCH_PROBED=1
+}
+wait_branch_probes() {
+  [[ ${#BRANCH_PROBE_PIDS[@]} -gt 0 ]] || return 0
+  wait "${BRANCH_PROBE_PIDS[@]}" 2>/dev/null || true
+  BRANCH_PROBE_PIDS=()
 }
 
 # Rebuild the branch-pinned cargo git tools whose branch has moved.
@@ -289,44 +398,76 @@ mise_upgrade() {
 #
 # refresh_branch_tools [tool...]: all such tools, or only the ones named.
 refresh_branch_tools() {
-  local tool path branch url built tip entry name
-  local -a stale=()
-  while IFS=$'\t' read -r tool path branch; do
-    if [[ $# -gt 0 ]] && ! printf '%s\n' "$@" | grep -qxF -- "$tool"; then
-      continue
-    fi
+  local tool path branch url built tip entry name idx=0
+  local -a stale=() up_to_date=()
+  if [[ $BRANCH_PROBED -eq 1 && $# -eq 0 ]]; then
+    wait_branch_probes
+  else
+    start_branch_probes "$@"
+    wait_branch_probes
+  fi
+  BRANCH_PROBED=0
+
+  for entry in "${BRANCH_PROBE_ROWS[@]}"; do
+    IFS=$'\t' read -r tool path branch <<<"$entry"
     url=${tool#cargo:}
     built=$(grep -oE '#[0-9a-f]{40}' "$path/.crates.toml" 2>/dev/null | head -n1 | tr -d '#') || true
-    tip=$(git ls-remote "$url" "refs/heads/$branch" 2>/dev/null | cut -f1) || true
+    tip=$(cat "$BRANCH_PROBE_DIR/$idx" 2>/dev/null || true)
+    ((idx++)) || true
     if [[ -z "$tip" ]]; then
       warn "could not read $branch of $url; leaving it as is"
     elif [[ "$built" != "$tip" ]]; then
       if [[ -n "$built" ]]; then
-        stale+=("$tool"$'\t'"$path"$'\t'"Rebuilding"$'\t'"$tip"$'\t'"${url##*/} ${built:0:7} → ${tip:0:7}")
+        stale+=("$tool"$'\t'"$path"$'\t'"$branch"$'\t'"Rebuilding"$'\t'"$tip"$'\t'"${url##*/} ${built:0:7} → ${tip:0:7}")
       else
-        stale+=("$tool"$'\t'"$path"$'\t'"Installing"$'\t'"$tip"$'\t'"${url##*/} ${tip:0:7}")
+        stale+=("$tool"$'\t'"$path"$'\t'"$branch"$'\t'"Installing"$'\t'"$tip"$'\t'"${url##*/} ${tip:0:7}")
       fi
     else
       # Up to date: a dev copy older than this build is one left behind by a
       # rebuild on another day, or on this machine before mise had built it.
       drop_stale_dev_copy "$path"
       drop_old_checkouts "$url" "$path"
-      # A build from before there was a store, or from while the NAS was away.
       name=${url##*/} name=${name%.git}
-      if is_artifacts_builder && artifacts_on && ! artifacts_has "$name" "$tip"; then
+      up_to_date+=("$name"$'\t'"$tip"$'\t'"$path")
+    fi
+  done
+
+  # A build from before there was a store, or from while the NAS was away:
+  # check all up-to-date tools against the NAS in parallel before publishing.
+  if [[ ${#up_to_date[@]} -gt 0 ]] && is_artifacts_builder && artifacts_on; then
+    artifacts_platform
+    ensure_work_dir
+    local pub_dir="$WORK_DIR/artifacts-has"
+    rm -rf "$pub_dir"
+    mkdir -p "$pub_dir"
+    local -a pub_pids=()
+    local i=0
+    for entry in "${up_to_date[@]}"; do
+      IFS=$'\t' read -r name tip path <<<"$entry"
+      (
+        artifacts_has "$name" "$tip" || printf '1\n' >"$pub_dir/$i"
+      ) &
+      pub_pids+=($!)
+      ((i++)) || true
+    done
+    wait "${pub_pids[@]}" 2>/dev/null || true
+    i=0
+    for entry in "${up_to_date[@]}"; do
+      IFS=$'\t' read -r name tip path <<<"$entry"
+      if [[ -f "$pub_dir/$i" ]]; then
         publish_build "$name" "$tip" "$path"
       fi
-    fi
-  done < <(mise ls --current --json 2>/dev/null |
-    jq -r 'to_entries[] | .key as $k | .value[]
-           | select(($k | startswith("cargo:https://")) and (.version | startswith("branch:")))
-           | "\($k)\t\(.install_path)\t\(.version | ltrimstr("branch:"))"' 2>/dev/null || true)
+      ((i++)) || true
+    done
+  fi
 
   BRANCH_TOOLS_STALE=${#stale[@]}
   [[ ${#stale[@]} -gt 0 ]] || return 0
+  # Make sure the before-size snapshot has finished before any install/rebuild.
+  finish_disk_usage
   local verb what ok
   for entry in "${stale[@]}"; do
-    IFS=$'\t' read -r tool path verb tip what <<<"$entry"
+    IFS=$'\t' read -r tool path branch verb tip what <<<"$entry"
     ok=false
     name=${tool##*/} name=${name%.git}
     if fetch_build "$tool" "$path" "$name" "$tip" "$what"; then
@@ -335,7 +476,7 @@ refresh_branch_tools() {
     fi
     begin_step "$GREEN" "$verb" "$what"
     if [[ $verb == Rebuilding ]]; then
-      staged_rebuild "$tool" "$path" && ok=true
+      staged_rebuild "$tool" "$path" "$branch" && ok=true
     else
       quietly mise install --force "$tool" && ok=true
     fi
@@ -418,11 +559,13 @@ swap_in() {
 # the tool is never missing, and running copies keep their old inode. The
 # cargo metadata goes across too, so the next check sees the new commit.
 staged_rebuild() {
-  local tool=$1 path=$2 url branch staging f status=0
+  local tool=$1 path=$2 branch=${3:-} url staging f status=0
   local -a args
   url=${tool#cargo:}
-  branch=$(mise ls --current --json 2>/dev/null |
-    jq -r --arg k "$tool" '.[$k][0].version | ltrimstr("branch:")')
+  if [[ -z "$branch" ]]; then
+    branch=$(mise ls --current --json 2>/dev/null |
+      jq -r --arg k "$tool" '.[$k][0].version | ltrimstr("branch:")')
+  fi
   args=(install --git "$url" --branch "$branch" --force)
   if [[ -f "$path/.mise-cargo-install.toml" ]]; then
     grep -qE '^locked *= *true' "$path/.mise-cargo-install.toml" && args+=(--locked)
@@ -497,22 +640,27 @@ drop_stale_dev_copy() {
 # drop_old_checkouts <repo url> <mise install path>
 drop_old_checkouts() {
   local name=${1##*/} built dir old kept removed=0
+  local -a stale_dirs=()
   name=${name%.git}
   built=$(grep -oE '#[0-9a-f]{40}' "$2/.crates.toml" 2>/dev/null | head -n1 | tr -d '#') || true
   [[ -n "$name" && -n "$built" ]] || return 0
-  ! pgrep -x cargo >/dev/null 2>&1 || return 0
   for kept in "${CARGO_HOME:-$HOME/.cargo}/git/checkouts/$name"-*/"${built:0:7}"*; do
     [[ -d "$kept" && "$built" == "${kept##*/}"* ]] || continue
     dir=${kept%/*}
     for old in "$dir"/*; do
       # Only what is named as a commit is.
       [[ -d "$old" && "$old" != "$kept" && "${old##*/}" =~ ^[0-9a-f]{7,40}$ ]] || continue
-      if rm -rf -- "${old:?}"; then
-        ((removed++)) || true
-      else
-        warn "could not remove $old"
-      fi
+      stale_dirs+=("$old")
     done
+  done
+  [[ ${#stale_dirs[@]} -gt 0 ]] || return 0
+  ! pgrep -x cargo >/dev/null 2>&1 || return 0
+  for old in "${stale_dirs[@]}"; do
+    if rm -rf -- "${old:?}"; then
+      ((removed++)) || true
+    else
+      warn "could not remove $old"
+    fi
   done
   [[ $removed -eq 0 ]] || say "$YELLOW" "Removed" "$removed old checkout$([[ $removed -eq 1 ]] || echo s) of $name"
 }
@@ -656,11 +804,134 @@ SCAN_PROBLEMS=()
 SCAN_COMMANDS=0
 SCAN_TOOLS=0
 scan_mise_tools() {
-  local tool installed path dir file name why mine found
   local installs="$MISE_DATA_DIR/installs" shims="$MISE_DATA_DIR/shims"
   SCAN_PROBLEMS=()
   SCAN_COMMANDS=0
   SCAN_TOOLS=0
+
+  local ls_json bin_paths
+  ls_json=$(mise ls --current --json 2>/dev/null || true)
+  [[ -n "$ls_json" ]] || return 0
+  if [[ $# -gt 0 ]]; then
+    bin_paths=$(mise bin-paths "$@" 2>/dev/null || true)
+  else
+    bin_paths=$(mise bin-paths 2>/dev/null || true)
+  fi
+
+  # Use the system Python (never mise's python shim, which may be what is
+  # broken) to check every executable and shim in one process instead of
+  # spawning mise + head/od/tr hundreds of times.
+  if [[ -x /usr/bin/python3 ]]; then
+    local line kind c t
+    while IFS= read -r line; do
+      if [[ "$line" == COUNTS$'\t'* ]]; then
+        IFS=$'\t' read -r kind c t <<<"$line"
+        SCAN_COMMANDS=$c
+        SCAN_TOOLS=$t
+      elif [[ -n "$line" ]]; then
+        SCAN_PROBLEMS+=("$line")
+      fi
+    done < <(/usr/bin/python3 -c '
+import json, os, shutil, sys
+
+installs, shims, home, raw_bin_paths = sys.argv[1:5]
+wanted = set(sys.argv[5:])
+data = json.loads(sys.stdin.read() or "{}")
+
+installs_prefix = installs.rstrip("/") + "/"
+bin_dirs = [d for d in raw_bin_paths.splitlines() if d.startswith(installs_prefix)]
+
+MAGIC_BINS = (b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
+
+def short_home(p):
+    return "~" + p[len(home):] if home and p.startswith(home) else p
+
+def exec_problem(path):
+    if not os.path.exists(path):
+        try:
+            target = os.readlink(path)
+        except OSError:
+            target = ""
+        return f"dangling link to {target}"
+    try:
+        if os.path.getsize(path) == 0:
+            return "empty file"
+        with open(path, "rb") as fp:
+            head = fp.readline(4096)
+    except OSError:
+        return "neither a binary nor a #! script"
+    if head[:4] in MAGIC_BINS:
+        return ""
+    if not head.startswith(b"#!"):
+        return "neither a binary nor a #! script"
+    line = head[2:].rstrip(b"\r\n").decode("latin-1")
+    words = line.split()
+    cmd = words[0] if words else ""
+    if cmd.endswith("/env"):
+        i = 1
+        while i < len(words) and (words[i].startswith("-") or "=" in words[i]):
+            i += 1
+        cmd = words[i] if i < len(words) else ""
+        if not cmd or shutil.which(cmd) is None:
+            return f"its interpreter, {cmd}, is not on PATH"
+    elif not (cmd and os.path.isfile(cmd) and os.access(cmd, os.X_OK)):
+        return f"its interpreter, {short_home(cmd)}, is gone"
+    return ""
+
+commands = 0
+tools = 0
+problems = []
+
+for tool, entries in data.items():
+    if wanted and tool not in wanted:
+        continue
+    for entry in entries:
+        installed = entry.get("installed") is True
+        path = (entry.get("install_path") or "").rstrip("/")
+        if not installed:
+            problems.append(f"{tool}\tnot installed")
+            continue
+        parent = os.path.dirname(path)
+        parent_prefix = parent + "/"
+        matched_dirs = [d for d in bin_dirs if d == parent or d.startswith(parent_prefix)]
+        if not matched_dirs:
+            continue
+        tools += 1
+        found = False
+        for d in matched_dirs:
+            try:
+                names = sorted(os.listdir(d))
+            except OSError:
+                continue
+            for name in names:
+                if name.startswith("."):
+                    continue
+                f = os.path.join(d, name)
+                if not (os.path.islink(f) or (os.path.isfile(f) and os.access(f, os.X_OK))):
+                    continue
+                found = True
+                commands += 1
+                why = exec_problem(f)
+                if not os.path.exists(os.path.join(shims, name)):
+                    why = why or "no shim"
+                if why:
+                    problems.append(f"{tool}\t{name}: {why}")
+        if not found:
+            problems.append(f"{tool}\tno commands in {short_home(path)}")
+
+print(f"COUNTS\t{commands}\t{tools}")
+for p in problems:
+    print(p)
+' "$installs" "$shims" "$HOME" "$bin_paths" "$@" <<<"$ls_json")
+    return 0
+  fi
+
+  local tool installed path parent dir file name why mine found
+  local -a all_bin_dirs=()
+  while IFS= read -r dir; do
+    [[ "$dir" == "$installs"/* ]] || continue
+    all_bin_dirs+=("$dir")
+  done <<<"$bin_paths"
 
   while IFS=$'\t' read -r tool installed path; do
     if [[ $# -gt 0 ]] && ! printf '%s\n' "$@" | grep -qxF -- "$tool"; then
@@ -670,11 +941,10 @@ scan_mise_tools() {
       SCAN_PROBLEMS+=("$tool"$'\t'"not installed")
       continue
     fi
+    parent=${path%/*}
     mine=0 found=0
-    while IFS= read -r dir; do
-      # rust's bin path is ~/.cargo/bin, which holds `cargo install` builds of
-      # my own as well; those are not rust's, and not mise's to reinstall.
-      [[ "$dir" == "$installs"/* ]] || continue
+    for dir in "${all_bin_dirs[@]}"; do
+      [[ "$dir" == "$parent" || "$dir" == "$parent"/* ]] || continue
       mine=1
       for file in "$dir"/*; do
         [[ -L "$file" || (-f "$file" && -x "$file") ]] || continue
@@ -685,12 +955,11 @@ scan_mise_tools() {
         [[ -e "$shims/$name" ]] || why=${why:-"no shim"}
         [[ -z "$why" ]] || SCAN_PROBLEMS+=("$tool"$'\t'"$name: $why")
       done
-    done < <(mise bin-paths "$tool" 2>/dev/null)
+    done
     ((mine)) || continue
     ((SCAN_TOOLS++)) || true
     ((found)) || SCAN_PROBLEMS+=("$tool"$'\t'"no commands in ${path/#$HOME/\~}")
-  done < <(mise ls --current --json 2>/dev/null |
-    jq -r 'to_entries[] | .key as $k | .value[] | "\($k)\t\(.installed)\t\(.install_path)"' 2>/dev/null || true)
+  done < <(jq -r 'to_entries[] | .key as $k | .value[] | "\($k)\t\(.installed)\t\(.install_path)"' <<<"$ls_json" 2>/dev/null || true)
 }
 
 # exec_problem <file>: why <file> could not be run, or nothing if it could.
@@ -723,14 +992,30 @@ exec_problem() {
   fi
 }
 
+size_before=""
+SIZE_BEFORE_PID=""
+SIZE_BEFORE_FILE=""
+start_disk_usage() {
+  ensure_work_dir
+  SIZE_BEFORE_FILE="$WORK_DIR/size_before"
+  mise_disk_usage >"$SIZE_BEFORE_FILE" &
+  SIZE_BEFORE_PID=$!
+}
+finish_disk_usage() {
+  [[ -n "$SIZE_BEFORE_PID" ]] || return 0
+  wait "$SIZE_BEFORE_PID" 2>/dev/null || true
+  size_before=$(cat "$SIZE_BEFORE_FILE" 2>/dev/null || echo 0)
+  SIZE_BEFORE_PID=""
+}
+
 report_disk_usage() {
+  finish_disk_usage
+  [[ -n "$size_before" ]] || size_before=$(mise_disk_usage)
   local size_after
   size_after=$(mise_disk_usage)
   say "$GREEN" "Disk" "mise $(numfmt --to=iec "$size_before") → $(numfmt --to=iec "$size_after") \
 $DIM(saved $(numfmt --to=iec -- $((size_before - size_after))))$RESET"
 }
-
-size_before=$(mise_disk_usage)
 
 # One tool that will not build must not take the rest of the run with it: the
 # upgrade is allowed to fail, everything after it still runs, and the failure is
@@ -745,16 +1030,39 @@ upgrade_ok=true
 # is ahead of the shims on PATH, and that one is whatever was in the working
 # tree when it was built.
 branch_status() {
-  local tool path branch url name built tip bin note behind=0
-  local -a rows=()
+  local tool path branch url name built tip bin note behind=0 idx=0
+  local -a rows=() matched_rows=() pids=()
+  ensure_work_dir
+  local tip_dir="$WORK_DIR/check-tips"
+  rm -rf "$tip_dir"
+  mkdir -p "$tip_dir"
+
   while IFS=$'\t' read -r tool path branch; do
+    [[ -n "$tool" ]] || continue
     url=${tool#cargo:}
     name=${url##*/}
     if [[ ${#names[@]} -gt 0 ]]; then
       grep -qiF -f <(printf '%s\n' "${names[@]}") <<<"$name" || continue
     fi
+    matched_rows+=("$tool"$'\t'"$path"$'\t'"$branch")
+    (
+      git ls-remote "$url" "refs/heads/$branch" 2>/dev/null | cut -f1 >"$tip_dir/$idx"
+    ) &
+    pids+=($!)
+    ((idx++)) || true
+  done < <(list_branch_tools)
+
+  [[ ${#pids[@]} -eq 0 ]] || wait "${pids[@]}" 2>/dev/null || true
+
+  local entry
+  idx=0
+  for entry in "${matched_rows[@]}"; do
+    IFS=$'\t' read -r tool path branch <<<"$entry"
+    url=${tool#cargo:}
+    name=${url##*/}
     built=$(grep -oE '#[0-9a-f]{40}' "$path/.crates.toml" 2>/dev/null | head -n1 | tr -d '#') || true
-    tip=$(git ls-remote "$url" "refs/heads/$branch" 2>/dev/null | cut -f1) || true
+    tip=$(cat "$tip_dir/$idx" 2>/dev/null || true)
+    ((idx++)) || true
     note=""
     while read -r bin; do
       [[ -n "$bin" && -x "${CARGO_HOME:-$HOME/.cargo}/bin/$bin" ]] && note="  ${YELLOW}but ~/.cargo/bin/$bin (a dev build) is what runs$RESET"
@@ -772,10 +1080,7 @@ branch_status() {
       BEHIND_TOOLS+=("$tool")
       ((behind++)) || true
     fi
-  done < <(mise ls --current --json 2>/dev/null |
-    jq -r 'to_entries[] | .key as $k | .value[]
-           | select(($k | startswith("cargo:https://")) and (.version | startswith("branch:")))
-           | "\($k)\t\(.install_path)\t\(.version | ltrimstr("branch:"))"' 2>/dev/null || true)
+  done
 
   if [[ ${#rows[@]} -eq 0 ]]; then
     say "$DIM" "Checked" "${DIM}no branch-built tools${names[*]:+ matching ${names[*]}}$RESET"
@@ -842,9 +1147,11 @@ if [[ $check -eq 0 && ${#names[@]} -gt 0 ]]; then
 fi
 
 if [[ ${#tools[@]} -gt 0 ]]; then
+  start_disk_usage
   say "$CYAN" "Upgrading" "${tools[*]}"
   sync_rustup_default
   refresh_branch_tools "${tools[@]}"
+  finish_disk_usage
   mise_upgrade "${tools[@]}" || upgrade_ok=false
   sync_rustup_default
   quietly mise prune --yes "${tools[@]}" || warn "mise prune failed; continuing"
@@ -862,6 +1169,9 @@ if [[ ${#tools[@]} -gt 0 ]]; then
   exit 0
 fi
 
+# Snapshot disk usage in the background while dotfiles pull runs.
+start_disk_usage
+
 # Update dotfiles first (best-effort — don't abort the mise update if this
 # fails, e.g. offline, merge conflict, or detached HEAD). Run in a subshell so
 # a failed `cd`/`git pull` can't strand us in the wrong directory.
@@ -872,6 +1182,11 @@ if [[ -z "${UQ_LOG_DIR:-}" ]]; then
     warn "dotfiles update failed; continuing with mise update"
   fi
 fi
+finish_disk_usage
+
+# Start probing GitHub for branch-pinned tools in the background while mise
+# updates itself: pure git ls-remote calls that do not touch mise at all.
+start_branch_probes
 
 mise_was=$(mise --version 2>/dev/null | awk 'NR==1 {print $1}')
 begin_step "$CYAN" "Updating" "mise itself"
