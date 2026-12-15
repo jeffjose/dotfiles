@@ -218,15 +218,18 @@ desktop=0 corp=0
 is_corp_host && corp=1
 conf_d "$desktop" desktop "$DESKTOP_MISE_CONFIG" "not a desktop"
 conf_d "$corp" corp "$CORP_MISE_CONFIG" "not a corp host"
+nas=0
+[ "$corp" -eq 0 ] && has_artifacts_mount && nas=1
+conf_d "$nas" nas "$NAS_MISE_CONFIG" "no NAS artifacts mount"
 
 # Compiled crates shared between my machines: kache keeps them on the NAS as
-# well as here. Only where the NAS is mounted and kache is installed, which a
+# well as here. Only where the NAS's artifacts are mounted (a desktop or a
+# server: apps/mise-nas.toml installs kache there) and kache is installed, which a
 # first run of ./setup is too early for; the next one (every `up`) does it.
 #
 # kache reaches the NAS through a link that nas-link.service takes away while
 # the NAS does not answer, see scripts/utils/nas-link.sh.
-if [ "$desktop" -eq 1 ] && [ "$corp" -eq 0 ] &&
-  grep -qE '^[^#]+[[:space:]]/mnt/matterhorn/artifacts[[:space:]]' /etc/fstab 2>/dev/null &&
+if [ "$nas" -eq 1 ] &&
   [ -x "$HOME/.local/share/mise/shims/kache" ]; then
   [ -d "$HOME/.config/systemd/user" ] || run "$GREEN" "Creating" "~/.config/systemd/user" mkdir -p "$HOME/.config/systemd/user"
   link "$DOTFILES_DIR/services/nas-link.service" "$HOME/.config/systemd/user/nas-link.service"

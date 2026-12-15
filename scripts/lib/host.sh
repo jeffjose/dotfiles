@@ -13,6 +13,13 @@
 # It is read as data, never sourced.
 HOST_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/dotfiles/host.conf"
 DESKTOP_MISE_CONFIG="$HOME/dotfiles/apps/mise-desktop.toml"
+NAS_MISE_CONFIG="$HOME/dotfiles/apps/mise-nas.toml"
+
+# Whether /etc/fstab mounts the NAS's artifacts share (kache's, and the
+# branch-built tools'), on a desktop or a server alike.
+has_artifacts_mount() {
+  grep -qE '^[^#]+[[:space:]]/mnt/matterhorn/artifacts[[:space:]]' /etc/fstab 2>/dev/null
+}
 
 # host_conf_get <key>: the value recorded for this machine, or nothing
 host_conf_get() {

@@ -1,0 +1,10 @@
+# The tools a machine that mounts the NAS's artifacts share gets, whatever its
+# profile: ./setup links this file to ~/.config/mise/conf.d/nas.toml when
+# /etc/fstab has /mnt/matterhorn/artifacts (and the machine is not corp), and
+# takes the link away when it does not.
+
+[tools]
+# Compiled crates shared through the NAS (see the kache part of ./setup), for
+# every machine that builds Rust, whatever its profile (basalt is recorded
+# as a server).
+"cargo:kache" = "latest"
