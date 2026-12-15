@@ -106,3 +106,13 @@ when = "command -v claude-sessions >/dev/null && test -d ~/.claude/sessions"
 every = "1m"
 notice = "{value}: Restore in jot, or claude-sessions restore"
 level = "warn"
+
+# gcert-fleet: zero-network local cache check (<5ms); shows a notice only when
+# any host in the fleet is expired or within 2h of expiring.
+[[probe]]
+name = "gcert_fleet"
+run = "gcert-fleet twig-probe"
+when = "command -v gcert-fleet >/dev/null && test -f ~/.cache/gcert-fleet/status.json"
+every = "1m"
+notice = "{value}"
+level = "warn"
