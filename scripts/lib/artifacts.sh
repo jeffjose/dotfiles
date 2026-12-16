@@ -68,6 +68,8 @@ artifacts_tool_dir() {
 # Lists the directories rather than testing for the file: NFS remembers for up
 # to a minute that a file was not there, but opening a directory asks the
 # server again, and this is called right after the builder has published.
+# The server only answers "changed" because artifacts_publish touches the
+# directory; mergerfs does not move its mtime on its own.
 artifacts_has() {
   local dir
   artifacts_on || return 1
@@ -121,6 +123,13 @@ artifacts_publish() {
   while IFS= read -r old; do
     timeout -k 1 10 rm -f -- "$dir/$old"
   done < <(timeout -k 1 10 ls -t "$dir" | grep -E '^[0-9a-f]{40}\.tar\.gz$' | tail -n +$((ARTIFACTS_KEEP + 1)))
+  # The NAS serves this from mergerfs, where adding or removing a file leaves
+  # the directory's mtime/ctime as they were. That is what other NFS clients
+  # check to see that their cached listing is stale, so without this they go
+  # on listing the old builds for as long as they like: skyfall asked woodwind
+  # for jot 0c6ab8a, woodwind had it published already, and skyfall still did
+  # not see it and compiled it itself (2026-12-16).
+  timeout -k 1 10 touch "$dir" "${dir%/*}" || true
   return 0
 }
 
