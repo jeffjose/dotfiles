@@ -41,7 +41,9 @@ opencode = "latest"
 #"go:github.com/antonmedv/watch" = "latest"
 #"go:github.com/monasticacademy/httptap" = "latest"
 #"go:github.com/charmbracelet/crush" = "latest"
-"go:github.com/boldsoftware/shoulder" = "latest"
+# Fork with -tab (for the shoulder Chrome extension). "main", not "latest":
+# the fork carries upstream's tags, whose go.mod still says boldsoftware.
+"go:github.com/jeffjose/shoulder" = "main"
 
 
 # Git utilities
