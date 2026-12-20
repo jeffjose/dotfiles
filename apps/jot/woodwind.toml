@@ -58,3 +58,44 @@ host = "cinderblock"
 [[machine]]
 host = "skyfall"
 color = "amber"
+
+# Always open, their agents running (jot: Settings > Workspaces).
+[[workspace]]
+name = "jot"
+cwd = "~/scripts/jot"
+agents = ["claude"]
+
+[[workspace]]
+name = "jog"
+cwd = "~/scripts/jog"
+agents = ["claude"]
+
+[[workspace]]
+name = "homelab"
+cwd = "~/scripts/homelab"
+agents = ["claude"]
+
+[[workspace]]
+name = "comfyx"
+cwd = "~/scripts/comfyx"
+agents = ["claude"]
+
+[[workspace]]
+name = "graphprix"
+cwd = "~/scripts/graphprix"
+agents = ["claude"]
+
+[[workspace]]
+name = "flick"
+cwd = "~/scripts/flick"
+agents = ["claude"]
+
+[[workspace]]
+name = "pip"
+cwd = "~/scripts/pip"
+agents = ["claude"]
+
+[[workspace]]
+name = "options"
+cwd = "~/scripts/options"
+agents = ["claude", "agy"]
