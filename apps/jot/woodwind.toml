@@ -98,4 +98,4 @@ agents = ["claude"]
 [[workspace]]
 name = "options"
 cwd = "~/scripts/options"
-agents = ["claude", "agy"]
+agents = ["claude"]
