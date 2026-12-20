@@ -189,6 +189,16 @@ while IFS=$'\t' read -r target src; do
   link "$src" "$target"
 done < <(for src in "${!SYMLINKS[@]}"; do printf '%s\t%s\n' "${SYMLINKS[$src]}" "$src"; done | sort)
 
+# jot's config, a file a machine (apps/jot/<hostname>.toml): its [[workspace]]s
+# with `agents` are opened by jot as soon as they are here, a Claude Code or agy
+# running in each, so one file for all would start them everywhere. A machine
+# with no file of its own keeps the config it has.
+jot_config="$DOTFILES_DIR/apps/jot/$(hostname -s).toml"
+if [ -f "$jot_config" ]; then
+  [ -d "$HOME/.config/jot" ] || run "$GREEN" "Creating" "~/.config/jot" mkdir -p "$HOME/.config/jot"
+  link "$jot_config" "$HOME/.config/jot/config.toml"
+fi
+
 for target in "${RETIRED_LINKS[@]}"; do
   if [ -L "$target" ] && [[ "$(readlink "$target")" == "$DOTFILES_DIR/"* ]]; then
     run "$YELLOW" "Unlinking" "$(short "$target") — no longer in the dotfiles" rm "$target"
